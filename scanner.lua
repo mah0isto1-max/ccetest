@@ -10,6 +10,7 @@
 --   scanner 0 6000 0.10      -- custom dwell time per channel (seconds)
 --
 -- Controls:
+--   [A] Toggle Active TX Probe (finds silent/idle RX modems with no code!)
 --   [L] Lock / Unlock on last hit channel (live monitor)
 --   [P] Pause / Resume scan
 --   [X] Exit
@@ -99,14 +100,23 @@ local function extractCoords(val, path, out, depth)
 end
 
 -- ---------- State ----------
+local anyCanTx = false
+for _, entry in ipairs(modems) do
+  local okTx, canTx = pcall(entry.m.canTransmit)
+  entry.canTx = (okTx and canTx == true)
+  if entry.canTx then anyCanTx = true end
+end
+
 local state = {
-  running  = true,
-  paused   = false,
-  lockedCh = nil,
-  curCh    = CH_START,
-  hits     = {}, -- recent hits list
-  totalHit = 0,
-  lastCh   = nil,
+  running     = true,
+  paused      = false,
+  activeProbe = anyCanTx, -- auto-ON if scanner modem has TX antenna!
+  lockedCh    = nil,
+  curCh       = CH_START,
+  hits        = {}, -- recent hits list
+  foundRx     = {}, -- ch -> true (avoid duplicate spam per sweep)
+  totalHit    = 0,
+  lastCh      = nil,
 }
 
 local function formatBearing(m)
@@ -123,8 +133,9 @@ local function redraw()
   term.setCursorPos(1, 1)
   local w, h = term.getSize()
   local modeStr = state.lockedCh and ("LOCK CH:" .. state.lockedCh) or (state.paused and "PAUSED" or ("SCAN " .. state.curCh))
+  local txStr = state.activeProbe and "TX:ON" or "TX:OFF"
   print(("=== CCE RADIO SCANNER (%d-%d) ==="):format(CH_START, CH_END))
-  print(("State: %-13s | Modems: %d | Hits: %d"):format(modeStr, #modems, state.totalHit))
+  print(("%-12s | %-6s | M:%d | Hits:%d"):format(modeStr, txStr, #modems, state.totalHit))
   print(string.rep("-", math.min(w, 51)))
 
   local maxRows = math.max(3, h - 5)
@@ -135,7 +146,7 @@ local function redraw()
   end
 
   term.setCursorPos(1, h)
-  term.write("[L]LockLast [P]Pause [X]Exit -> intercept.log")
+  term.write("[A]ActiveTX [L]Lock [P]Pause [X]Exit")
 end
 
 local function handlePacket(pin, sender, data, ch, margin, keyName)
@@ -196,11 +207,30 @@ local function sweepLoop()
         local c = ch + (idx - 1)
         if c > CH_END then c = CH_START + (c - CH_END - 1) end
         pcall(entry.m.setChannel, c)
+        -- Active TX Probe: detects even idle/silent RX modems with NO code!
+        if state.activeProbe and entry.canTx then
+          local okT, n = pcall(entry.m.transmit, "ping")
+          if okT and type(n) == "number" and n > 0 then
+            state.lastCh = c
+            if not state.foundRx[c] then
+              state.foundRx[c] = true
+              state.totalHit = state.totalHit + 1
+              local line = ("CH:%-4d [RX FOUND] count=%d (idle/active)"):format(c, n)
+              state.hits[#state.hits + 1] = line
+              if #state.hits > 60 then table.remove(state.hits, 1) end
+              logLine(("[t=%.1f] %s"):format(os.clock(), line))
+              redraw()
+            end
+          end
+        end
       end
       state.curCh = ch
       if (ch - CH_START) % 10 == 0 then redraw() end
       ch = ch + #modems
-      if ch > CH_END then ch = CH_START end
+      if ch > CH_END then
+        ch = CH_START
+        state.foundRx = {}
+      end
       sleep(DWELL)
     end
   end
@@ -223,6 +253,11 @@ local function eventLoop()
       elseif p1 == keys.p then
         state.paused = not state.paused
         redraw()
+      elseif p1 == keys.a then
+        if anyCanTx then
+          state.activeProbe = not state.activeProbe
+          redraw()
+        end
       elseif p1 == keys.l then
         if state.lockedCh then
           state.lockedCh = nil
