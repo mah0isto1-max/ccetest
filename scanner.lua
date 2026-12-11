@@ -11,6 +11,7 @@
 --
 -- Controls:
 --   [A] Toggle Active TX Probe (finds silent/idle RX modems with no code!)
+--   [D] Measure distance to last found RX channel (auto TX level sweep)
 --   [L] Lock / Unlock on last hit channel (live monitor)
 --   [P] Pause / Resume scan
 --   [X] Exit
@@ -146,7 +147,7 @@ local function redraw()
   end
 
   term.setCursorPos(1, h)
-  term.write("[A]ActiveTX [L]Lock [P]Pause [X]Exit")
+  term.write("[A]TX [D]Dist [L]Lock [P]Pause [X]Exit")
 end
 
 local function handlePacket(pin, sender, data, ch, margin, keyName)
@@ -185,6 +186,85 @@ local function handlePacket(pin, sender, data, ch, margin, keyName)
 
   local fullRaw = (type(data) == "table") and textutils.serialise(data, { compact = true }) or tostring(data)
   logLine(("[t=%.1f] %s | RAW=%s"):format(os.clock(), line, fullRaw))
+  redraw()
+end
+
+local function measureDistance(ch)
+  local txEntry = nil
+  for _, entry in ipairs(modems) do
+    if entry.canTx then txEntry = entry; break end
+  end
+  if not txEntry or not ch then
+    state.hits[#state.hits + 1] = "DIST: need TX antenna + found channel!"
+    redraw()
+    return
+  end
+
+  local m = txEntry.m
+  local origCh  = m.getChannel and m.getChannel() or ch
+  local origLvl = m.getLevel and m.getLevel() or 1
+  local maxLvl  = m.getMaxLevel and m.getMaxLevel() or 32
+
+  local wasPaused = state.paused
+  state.paused = true
+  pcall(m.setChannel, ch)
+
+  -- Check max level first
+  pcall(m.setLevel, maxLvl)
+  local okMax, nMax = pcall(m.transmit, "ping")
+  if not okMax or type(nMax) ~= "number" or nMax <= 0 then
+    pcall(m.setLevel, origLvl)
+    pcall(m.setChannel, origCh)
+    state.paused = wasPaused
+    local line = ("CH:%-4d DIST: OUT OF RANGE (maxLvl=%d)"):format(ch, maxLvl)
+    state.hits[#state.hits + 1] = line
+    logLine(("[t=%.1f] %s"):format(os.clock(), line))
+    redraw()
+    return
+  end
+
+  -- Binary search minimum level where count > 0 (takes only ~5 steps!)
+  local lo, hi = 1, maxLvl
+  local minLvl = maxLvl
+  local rxCount = nMax
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    pcall(m.setLevel, mid)
+    local okT, n = pcall(m.transmit, "ping")
+    if okT and type(n) == "number" and n > 0 then
+      minLvl = mid
+      rxCount = n
+      hi = mid - 1
+    else
+      lo = mid + 1
+    end
+  end
+
+  -- Query exact mod range (accounts for antenna type & altitude bonus!)
+  pcall(m.setLevel, minLvl)
+  local okRHi, rHi = pcall(m.getRange)
+  rHi = (okRHi and type(rHi) == "number") and rHi or (minLvl * 40)
+
+  local rLo = 0
+  if minLvl > 1 then
+    pcall(m.setLevel, minLvl - 1)
+    local okRLo, valLo = pcall(m.getRange)
+    rLo = (okRLo and type(valLo) == "number") and valLo or ((minLvl - 1) * 40)
+  end
+
+  pcall(m.setLevel, origLvl)
+  pcall(m.setChannel, origCh)
+  state.paused = wasPaused
+
+  local line
+  if minLvl == 1 then
+    line = ("CH:%-4d DIST: <%.0fm (lvl=1, rx=%d)"):format(ch, rHi, rxCount)
+  else
+    line = ("CH:%-4d DIST: %.0f-%.0fm (lvl=%d, rx=%d)"):format(ch, rLo, rHi, minLvl, rxCount)
+  end
+  state.hits[#state.hits + 1] = line
+  if #state.hits > 60 then table.remove(state.hits, 1) end
+  logLine(("[t=%.1f] %s"):format(os.clock(), line))
   redraw()
 end
 
@@ -258,6 +338,8 @@ local function eventLoop()
           state.activeProbe = not state.activeProbe
           redraw()
         end
+      elseif p1 == keys.d then
+        measureDistance(state.lockedCh or state.lastCh)
       elseif p1 == keys.l then
         if state.lockedCh then
           state.lockedCh = nil
